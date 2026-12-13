@@ -7,11 +7,41 @@
  */
 #if defined(IS_BPF_HOST)
 
+#include "auxvars.h"
 #include "policy_log.h"
 #include "eps.h"
 #include "policy.h"
 #include "proxy.h"
 #include "trace.h"
+
+/* Kernel 5.15 counts every combination of the firewall's log details as a
+ * separate case, because those details are held while the connection is being
+ * recorded. It goes over its limit, and rejects the program.
+ *
+ * The fix stores the log details in a scratch area the kernel doesn't track,
+ * and reads them back when logging.
+ */
+struct host_policy_egress_verdict {
+	__u32 remote_label;
+	__u32 cookie;
+	__u8 match_type;
+	__u8 audited;
+};
+
+DEFINE_AUX(struct host_policy_egress_verdict, host_policy_egress_verdict);
+
+static __always_inline struct host_policy_egress_verdict *
+stash_host_policy_egress_verdict(__u32 remote_label, __u32 cookie, __u8 match_type,
+				 __u8 audited)
+{
+	struct host_policy_egress_verdict *v = AUX(host_policy_egress_verdict);
+
+	v->remote_label = remote_label;
+	v->cookie = cookie;
+	v->match_type = match_type;
+	v->audited = audited;
+	return v;
+}
 
 static __always_inline bool
 need_apply_host_policy_egress(bool is_host_id, bool is_from_proxy)
@@ -89,6 +119,7 @@ __ipv6_host_policy_egress(struct __ctx_buff *ctx, bool is_host_id, bool is_from_
 	__u16 proxy_port = 0;
 	__u32 cookie = 0;
 	bool apply_policy;
+	struct host_policy_egress_verdict *v;
 
 	trace->monitor = ct_buffer->monitor;
 	trace->reason = (enum trace_reason)ret;
@@ -114,6 +145,9 @@ __ipv6_host_policy_egress(struct __ctx_buff *ctx, bool is_host_id, bool is_from_
 					     &audited, &proxy_port, &cookie);
 	}
 
+	v = stash_host_policy_egress_verdict(dst_sec_identity, cookie, policy_match_type,
+					     audited);
+
 	/* Only create CT entry for accepted connections */
 	if (ret == CT_NEW && verdict == CTX_ACT_OK) {
 		struct ct_state ct_state_new = {};
@@ -130,10 +164,10 @@ __ipv6_host_policy_egress(struct __ctx_buff *ctx, bool is_host_id, bool is_from_
 	if (apply_policy) {
 		/* Emit verdict if drop or if allow for CT_NEW. */
 		if (verdict != CTX_ACT_OK || ret != CT_ESTABLISHED)
-			send_policy_verdict_notify(ctx, dst_sec_identity, tuple->dport,
+			send_policy_verdict_notify(ctx, v->remote_label, tuple->dport,
 						   tuple->nexthdr, POLICY_EGRESS, 1,
-						   verdict, proxy_port, policy_match_type, audited,
-						   cookie);
+						   verdict, proxy_port, v->match_type, v->audited,
+						   v->cookie);
 
 		if (proxy_port > 0 && (ret == CT_NEW || ret == CT_ESTABLISHED)) {
 			/* Trace the packet before it is forwarded to proxy */
@@ -349,6 +383,7 @@ __ipv4_host_policy_egress(struct __ctx_buff *ctx, bool is_host_id, bool is_from_
 	__u16 proxy_port = 0;
 	__u32 cookie = 0;
 	bool apply_policy;
+	struct host_policy_egress_verdict *v;
 
 	trace->monitor = ct_buffer->monitor;
 	trace->reason = (enum trace_reason)ret;
@@ -374,6 +409,9 @@ __ipv4_host_policy_egress(struct __ctx_buff *ctx, bool is_host_id, bool is_from_
 					     &audited, &proxy_port, &cookie);
 	}
 
+	v = stash_host_policy_egress_verdict(dst_sec_identity, cookie, policy_match_type,
+					     audited);
+
 	/* Only create CT entry for accepted connections */
 	if (ret == CT_NEW && verdict == CTX_ACT_OK) {
 		struct ct_state ct_state_new = {};
@@ -390,10 +428,10 @@ __ipv4_host_policy_egress(struct __ctx_buff *ctx, bool is_host_id, bool is_from_
 	if (apply_policy) {
 		/* Emit verdict if drop or if allow for CT_NEW. */
 		if (verdict != CTX_ACT_OK || ret != CT_ESTABLISHED)
-			send_policy_verdict_notify(ctx, dst_sec_identity, tuple->dport,
+			send_policy_verdict_notify(ctx, v->remote_label, tuple->dport,
 						   tuple->nexthdr, POLICY_EGRESS, 0,
-						   verdict, proxy_port, policy_match_type, audited,
-						   cookie);
+						   verdict, proxy_port, v->match_type, v->audited,
+						   v->cookie);
 
 		if (proxy_port > 0 && (ret == CT_NEW || ret == CT_ESTABLISHED)) {
 			/* Trace the packet before it is forwarded to proxy */
